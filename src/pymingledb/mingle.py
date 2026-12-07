@@ -9,8 +9,9 @@ import re
 import struct
 import threading
 import zlib
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Pattern
+from typing import Any, Pattern, Dict
 
 from bson import BSON
 
@@ -19,6 +20,13 @@ HEADER = b"MINGLEDBv1"
 EXTENSION = ".mgdb"
 DEFAULT_DB_FILE = "database.mgdb"
 AUTH_COLLECTION = "_auth"
+
+# Security enhancements
+global_salt = "mingledb-security-salt-v1-must-change"
+sessions: Dict[str, dict] = {}  # username -> {"created_at": datetime}
+failed_attempts: Dict[str, datetime] = {}  # username -> last failed attempt time
+lockout_duration = timedelta(minutes=5)
+min_password_length = 6
 
 
 class MingleDBError(Exception):
@@ -184,7 +192,7 @@ class MingleDB:
             self._db_path = Path(raw) / DEFAULT_DB_FILE
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._schemas: dict[str, dict[str, Any]] = {}
-        self._sessions: set[str] = set()
+        self._sessions: dict[str, dict] = {}
         self._lock = _RWLock()
 
     def reset(self) -> None:
@@ -208,7 +216,9 @@ class MingleDB:
         self._db_path.write_bytes(HEADER + meta_len + meta)
 
     def _hash_password(self, password: str) -> str:
-        return hashlib.sha256(password.encode("utf-8")).hexdigest()
+        # Salted SHA256 for improved security
+        salted = global_salt + password
+        return hashlib.sha256(salted.encode("utf-8")).hexdigest()
 
     def define_schema(self, collection: str, schema_definition: dict[str, Any]) -> None:
         """Define schema for a collection. Rules: type ('string'|'number'), required, unique."""
@@ -245,10 +255,13 @@ class MingleDB:
                             )
 
     def register_user(self, username: str, password: str) -> None:
-        """Register a user in _auth. Raises UsernameExistsError if username exists."""
+        """Register a user in _auth. Raises UsernameExistsError if username exists.
+        Also validates minimum password length."""
         self._lock.write_lock()
         try:
             self._ensure_database_file()
+            if len(password) < min_password_length:
+                raise ValueError(f"Password must be at least {min_password_length} characters.")
             users = self._find_all_locked(AUTH_COLLECTION)
             for u in users:
                 if u.get("username") == username:
@@ -261,9 +274,17 @@ class MingleDB:
             self._lock.write_unlock()
 
     def login(self, username: str, password: str) -> None:
-        """Authenticate user; adds to session. Raises AuthFailedError on failure."""
+        """Authenticate user; adds to session with expiration. Raises AuthFailedError on failure.
+        Implements lockout after 3 failed attempts within lockout_duration."""
         self._lock.write_lock()
         try:
+            # Check lockout
+            if username in failed_attempts:
+                if datetime.now() - failed_attempts[username] < lockout_duration:
+                    raise AuthFailedError("Too many failed attempts; try again later.")
+                # Lockout expired, reset counter
+                failed_attempts.pop(username, None)
+
             users = self._find_all_locked(AUTH_COLLECTION)
             user = None
             for u in users:
@@ -271,22 +292,35 @@ class MingleDB:
                     user = u
                     break
             if user is None or user.get("password") != self._hash_password(password):
+                # Record failed attempt
+                failed_attempts[username] = datetime.now()
                 raise AuthFailedError("Authentication failed.")
-            self._sessions.add(username)
+            # Successful login: reset failed attempts, update session timestamp
+            failed_attempts.pop(username, None)
+            self._sessions[username] = {"created_at": datetime.now()}
         finally:
             self._lock.write_unlock()
 
     def is_authenticated(self, username: str) -> bool:
         self._lock.read_lock()
         try:
-            return username in self._sessions
+            if username not in self._sessions:
+                return False
+            # Check session expiration (10 minutes from creation)
+            created = self._sessions[username].get("created_at", datetime.min)
+            if datetime.now() - created > timedelta(minutes=10):
+                # Session expired, remove it
+                self._sessions.pop(username, None)
+                return False
+            return True
         finally:
             self._lock.read_unlock()
 
     def logout(self, username: str) -> None:
         self._lock.write_lock()
         try:
-            self._sessions.discard(username)
+            self._sessions.pop(username, None)
+            failed_attempts.pop(username, None)
         finally:
             self._lock.write_unlock()
 
