@@ -117,4 +117,4 @@ def test_login_fails_wrong_password(tmp_db):
 def test_register_duplicate_username(tmp_db):
     tmp_db.register_user("admin", "secure123")
     with pytest.raises(UsernameExistsError):
-        tmp_db.register_user("admin", "other")
+        tmp_db.register_user("admin", "secure123456")
