@@ -132,6 +132,41 @@ def _match_query(doc: dict[str, Any], filter: dict[str, Any]) -> bool:
     return True
 
 
+class _RWLock:
+    """Read-write lock: multiple readers or one writer."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._reader_count = 0
+        self._writer_pending = False
+
+    def read_lock(self) -> None:
+        with self._cond:
+            self._reader_count += 1
+            # If a writer is pending, new readers wait
+            while self._writer_pending:
+                self._cond.wait()
+
+    def read_unlock(self) -> None:
+        with self._cond:
+            self._reader_count -= 1
+            if self._reader_count == 0:
+                self._cond.notify_all()
+
+    def write_lock(self) -> None:
+        with self._cond:
+            self._writer_pending = True
+            # Wait until no readers
+            while self._reader_count > 0:
+                self._cond.wait()
+
+    def write_unlock(self) -> None:
+        with self._cond:
+            self._writer_pending = False
+            self._cond.notify_all()
+
+
 class MingleDB:
     """
     Lightweight file-based NoSQL database.
@@ -150,15 +185,18 @@ class MingleDB:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._schemas: dict[str, dict[str, Any]] = {}
         self._sessions: set[str] = set()
-        self._lock = threading.RLock()
+        self._lock = _RWLock()
 
     def reset(self) -> None:
         """Remove database file and clear schemas and auth state."""
-        with self._lock:
+        self._lock.write_lock()
+        try:
             if self._db_path.exists():
                 self._db_path.unlink()
             self._schemas.clear()
             self._sessions.clear()
+        finally:
+            self._lock.write_unlock()
 
     def _ensure_database_file(self) -> None:
         if self._db_path.exists():
@@ -174,8 +212,11 @@ class MingleDB:
 
     def define_schema(self, collection: str, schema_definition: dict[str, Any]) -> None:
         """Define schema for a collection. Rules: type ('string'|'number'), required, unique."""
-        with self._lock:
+        self._lock.write_lock()
+        try:
             self._schemas[collection] = schema_definition
+        finally:
+            self._lock.write_unlock()
 
     def _validate_schema(self, collection: str, doc: dict[str, Any]) -> None:
         schema = self._schemas.get(collection)
@@ -205,7 +246,8 @@ class MingleDB:
 
     def register_user(self, username: str, password: str) -> None:
         """Register a user in _auth. Raises UsernameExistsError if username exists."""
-        with self._lock:
+        self._lock.write_lock()
+        try:
             self._ensure_database_file()
             users = self._find_all_locked(AUTH_COLLECTION)
             for u in users:
@@ -215,10 +257,13 @@ class MingleDB:
             self._insert_one_locked(
                 AUTH_COLLECTION, {"username": username, "password": hashed}
             )
+        finally:
+            self._lock.write_unlock()
 
     def login(self, username: str, password: str) -> None:
         """Authenticate user; adds to session. Raises AuthFailedError on failure."""
-        with self._lock:
+        self._lock.write_lock()
+        try:
             users = self._find_all_locked(AUTH_COLLECTION)
             user = None
             for u in users:
@@ -228,12 +273,22 @@ class MingleDB:
             if user is None or user.get("password") != self._hash_password(password):
                 raise AuthFailedError("Authentication failed.")
             self._sessions.add(username)
+        finally:
+            self._lock.write_unlock()
 
     def is_authenticated(self, username: str) -> bool:
-        return username in self._sessions
+        self._lock.read_lock()
+        try:
+            return username in self._sessions
+        finally:
+            self._lock.read_unlock()
 
     def logout(self, username: str) -> None:
-        self._sessions.discard(username)
+        self._lock.write_lock()
+        try:
+            self._sessions.discard(username)
+        finally:
+            self._lock.write_unlock()
 
     def _insert_one_locked(self, collection: str, doc: dict[str, Any]) -> None:
         raw = BSON.encode({"collection": collection, "doc": doc})
@@ -244,10 +299,13 @@ class MingleDB:
 
     def insert_one(self, collection: str, doc: dict[str, Any]) -> None:
         """Append one document. Validates schema if defined."""
-        with self._lock:
+        self._lock.write_lock()
+        try:
             self._ensure_database_file()
             self._validate_schema(collection, doc)
             self._insert_one_locked(collection, doc)
+        finally:
+            self._lock.write_unlock()
 
     def _read_all_records_locked(self) -> list[dict[str, Any]]:
         if not self._db_path.exists():
@@ -295,8 +353,11 @@ class MingleDB:
 
     def find_all(self, collection: str) -> list[dict[str, Any]]:
         """Return all documents in the collection."""
-        with self._lock:
+        self._lock.read_lock()
+        try:
             return self._find_all_locked(collection)
+        finally:
+            self._lock.read_unlock()
 
     def find(
         self,
@@ -305,9 +366,12 @@ class MingleDB:
     ) -> list[dict[str, Any]]:
         """Return documents matching the filter. Empty filter matches all."""
         filter = filter or {}
-        with self._lock:
+        self._lock.read_lock()
+        try:
             docs = self._find_all_locked(collection)
             return [d for d in docs if _match_query(d, filter)]
+        finally:
+            self._lock.read_unlock()
 
     def find_one(
         self,
@@ -315,8 +379,12 @@ class MingleDB:
         filter: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Return the first document matching the filter, or None."""
-        found = self.find(collection, filter or {})
-        return found[0] if found else None
+        self._lock.read_lock()
+        try:
+            found = self.find(collection, filter or {})
+            return found[0] if found else None
+        finally:
+            self._lock.read_unlock()
 
     def _write_all_records_locked(self, records: list[dict[str, Any]]) -> None:
         meta = json.dumps({"scope": "database", "format": "single-file-v2"}).encode(
@@ -346,7 +414,8 @@ class MingleDB:
         update: dict[str, Any],
     ) -> bool:
         """Update the first document matching query with update. Returns True if one was updated."""
-        with self._lock:
+        self._lock.write_lock()
+        try:
             docs = self._find_all_locked(collection)
             updated = False
             for i, doc in enumerate(docs):
@@ -356,10 +425,13 @@ class MingleDB:
             if updated:
                 self._rewrite_collection_locked(collection, docs)
             return updated
+        finally:
+            self._lock.write_unlock()
 
     def delete_one(self, collection: str, query: dict[str, Any]) -> bool:
         """Remove the first document matching query. Returns True if one was deleted."""
-        with self._lock:
+        self._lock.write_lock()
+        try:
             docs = self._find_all_locked(collection)
             out = []
             deleted = False
@@ -371,3 +443,5 @@ class MingleDB:
             if deleted:
                 self._rewrite_collection_locked(collection, out)
             return deleted
+        finally:
+            self._lock.write_unlock()
